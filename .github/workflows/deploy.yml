@@ -22,6 +22,7 @@ permissions:
 
 env:
   DEPLOY_PATH: /home/workspace/lilishop/www
+  DIST_BRANCH: dist-ui
 
 jobs:
   build:
@@ -111,12 +112,15 @@ jobs:
           SSH_HOST: ${{ secrets.TENCENT_HOST }}
           SSH_USER: ${{ secrets.TENCENT_USER }}
           SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
+          GITEE_SSH_KEY: ${{ secrets.GITEE_SSH_KEY }}
+          GITEE_REPO: ${{ vars.GITEE_REPO }}
         run: |
           has_error=0
-          for pair in TENCENT_HOST:SSH_HOST TENCENT_USER:SSH_USER TENCENT_SSH_KEY:SSH_KEY; do
+          for pair in TENCENT_HOST:SSH_HOST TENCENT_USER:SSH_USER TENCENT_SSH_KEY:SSH_KEY \
+                      GITEE_SSH_KEY:GITEE_SSH_KEY GITEE_REPO:GITEE_REPO; do
             var="${pair#*:}"
             if [[ -z "${!var}" ]]; then
-              echo "::error::缺少 ${pair%%:*} secret"
+              echo "::error::缺少 ${pair%%:*}"
               has_error=1
             fi
           done
@@ -134,10 +138,12 @@ jobs:
           SSH_PORT: ${{ secrets.TENCENT_PORT || 22 }}
           SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
           SSH_KNOWN_HOSTS: ${{ secrets.TENCENT_KNOWN_HOSTS }}
+          GITEE_SSH_KEY: ${{ secrets.GITEE_SSH_KEY }}
         run: |
           install -m 700 -d ~/.ssh
           printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
-          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$GITEE_SSH_KEY" > ~/.ssh/gitee_key
+          chmod 600 ~/.ssh/deploy_key ~/.ssh/gitee_key
           if [[ -n "$SSH_KNOWN_HOSTS" ]]; then
             printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/deploy_known_hosts
           else
@@ -145,22 +151,55 @@ jobs:
             ssh-keyscan -T 10 -p "$SSH_PORT" -H "$SSH_HOST" > ~/.ssh/deploy_known_hosts
             test -s ~/.ssh/deploy_known_hosts
           fi
+          ssh-keyscan -T 10 -H gitee.com >> ~/.ssh/deploy_known_hosts
 
-      - name: Sync static files
+      - name: Push dist to Gitee
+        env:
+          GITEE_REPO: ${{ vars.GITEE_REPO }}
+        run: |
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/gitee_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/deploy_known_hosts"
+          git init -q publish
+          cd publish
+          if git fetch -q --depth 1 "$GITEE_REPO" "$DIST_BRANCH"; then
+            git reset -q --hard FETCH_HEAD
+          fi
+          apps=""
+          for dir in ../dist/dist-*; do
+            app="${dir#../dist/dist-}"
+            test -f "$dir/index.html"
+            mkdir -p "$app"
+            rsync -a --delete "$dir/" "$app/"
+            apps="$apps $app"
+          done
+          git add -A
+          git -c user.name="github-actions" -c user.email="github-actions@users.noreply.github.com" \
+            commit -q --allow-empty -m "dist $GITHUB_SHA"
+          git push "$GITEE_REPO" "HEAD:refs/heads/$DIST_BRANCH"
+          echo "apps=$apps" >> "$GITHUB_ENV"
+
+      - name: Pull dist on server
         env:
           SSH_HOST: ${{ secrets.TENCENT_HOST }}
           SSH_PORT: ${{ secrets.TENCENT_PORT || 22 }}
           SSH_USER: ${{ secrets.TENCENT_USER }}
+          GITEE_REPO: ${{ vars.GITEE_REPO }}
         run: |
-          SSH_CMD="ssh -i $HOME/.ssh/deploy_key -p $SSH_PORT -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/deploy_known_hosts"
-          REMOTE="$SSH_USER@$SSH_HOST"
-          for dir in dist/dist-*; do
-            app="${dir#dist/dist-}"
-            test -f "$dir/index.html"
-            $SSH_CMD "$REMOTE" "mkdir -p '$DEPLOY_PATH/$app'"
-            rsync -az --delete -e "$SSH_CMD" "$dir/" "$REMOTE:$DEPLOY_PATH/$app/"
+          SSH_CMD="ssh -i $HOME/.ssh/deploy_key -p $SSH_PORT -o ServerAliveInterval=30 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/deploy_known_hosts"
+          $SSH_CMD "$SSH_USER@$SSH_HOST" "DEPLOY_PATH='$DEPLOY_PATH' GITEE_REPO='$GITEE_REPO' DIST_BRANCH='$DIST_BRANCH' APPS='$apps' bash -s" <<'EOF'
+          set -eu
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/gitee_deploy -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+          work="$DEPLOY_PATH/.$DIST_BRANCH"
+          rm -rf "$work"
+          git clone -q --depth 1 --branch "$DIST_BRANCH" "$GITEE_REPO" "$work"
+          for app in $APPS; do
+            test -f "$work/$app/index.html"
+            mkdir -p "$DEPLOY_PATH/$app"
+            rsync -a --delete "$work/$app/" "$DEPLOY_PATH/$app/"
+            echo "$app synced"
           done
+          rm -rf "$work"
+          EOF
 
       - name: Cleanup SSH key
         if: always()
-        run: rm -f ~/.ssh/deploy_key ~/.ssh/deploy_known_hosts
+        run: rm -f ~/.ssh/deploy_key ~/.ssh/gitee_key ~/.ssh/deploy_known_hosts
