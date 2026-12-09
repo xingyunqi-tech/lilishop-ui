@@ -22,29 +22,22 @@ permissions:
 
 env:
   DEPLOY_PATH: /home/workspace/lilishop/www
-  DIST_BRANCH: dist-ui
+  SRC_PATH: /home/workspace/lilishop/src-ui
 
 jobs:
-  build:
-    name: Build ${{ matrix.app }}
+  deploy:
+    name: Deploy to Tencent Cloud
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: true
-      matrix:
-        app: ${{ fromJSON((inputs.app == '' || inputs.app == 'all') && '["buyer","seller","manager","im"]' || format('["{0}"]', inputs.app)) }}
+    timeout-minutes: 60
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Check build variables
+      - name: Check secrets and variables
         env:
+          SSH_HOST: ${{ secrets.TENCENT_HOST }}
+          SSH_USER: ${{ secrets.TENCENT_USER }}
+          SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
+          GITEE_SSH_KEY: ${{ secrets.GITEE_SSH_KEY }}
+          GITEE_REPO: ${{ vars.GITEE_REPO }}
           BUYER_API_URL: ${{ vars.BUYER_API_URL }}
           MANAGER_API_URL: ${{ vars.MANAGER_API_URL }}
           IM_API_URL: ${{ vars.IM_API_URL }}
@@ -54,70 +47,10 @@ jobs:
           SELLER_URL: ${{ vars.SELLER_URL }}
         run: |
           has_error=0
-          for name in BUYER_API_URL MANAGER_API_URL IM_API_URL IM_WS_URL PC_URL WAP_URL SELLER_URL; do
-            if [[ -z "${!name}" ]]; then
-              echo "::error::缺少 ${name} variable"
-              has_error=1
-            fi
-          done
-          [[ $has_error -eq 0 ]]
-
-      - name: Point config.js at the deployed APIs
-        if: matrix.app != 'im'
-        env:
-          BUYER_API_URL: ${{ vars.BUYER_API_URL }}
-          MANAGER_API_URL: ${{ vars.MANAGER_API_URL }}
-          PC_URL: ${{ vars.PC_URL }}
-          WAP_URL: ${{ vars.WAP_URL }}
-        run: |
-          sed -i \
-            -e "s#https://buyer-api.pickmall.cn#${BUYER_API_URL}#g" \
-            -e "s#https://admin-api.pickmall.cn#${MANAGER_API_URL}#g" \
-            -e "s#https://pc-b2b2c.pickmall.cn#${PC_URL}#g" \
-            -e "s#https://m-b2b2c.pickmall.cn#${WAP_URL}#g" \
-            "${{ matrix.app }}/public/config.js"
-
-      - name: Install dependencies
-        working-directory: ${{ matrix.app }}
-        run: yarn install
-
-      - name: Build
-        working-directory: ${{ matrix.app }}
-        env:
-          VUE_APP_API_BASE_URL: ${{ vars.IM_API_URL }}
-          VUE_APP_WEB_SOCKET_URL: ${{ vars.IM_WS_URL }}
-          VUE_APP_BUYER: ${{ vars.BUYER_API_URL }}
-          VUE_APP_SELLER: ${{ vars.MANAGER_API_URL }}
-          VUE_APP_PC_URL: ${{ vars.PC_URL }}
-          VUE_APP_PC_STORE: ${{ vars.SELLER_URL }}
-        run: yarn build
-
-      - name: Upload dist
-        uses: actions/upload-artifact@v4
-        with:
-          name: dist-${{ matrix.app }}
-          path: ${{ matrix.app }}/dist
-          retention-days: 3
-          if-no-files-found: error
-
-  deploy:
-    name: Deploy to Tencent Cloud
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-
-    steps:
-      - name: Check secrets
-        env:
-          SSH_HOST: ${{ secrets.TENCENT_HOST }}
-          SSH_USER: ${{ secrets.TENCENT_USER }}
-          SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
-          GITEE_SSH_KEY: ${{ secrets.GITEE_SSH_KEY }}
-          GITEE_REPO: ${{ vars.GITEE_REPO }}
-        run: |
-          has_error=0
           for pair in TENCENT_HOST:SSH_HOST TENCENT_USER:SSH_USER TENCENT_SSH_KEY:SSH_KEY \
-                      GITEE_SSH_KEY:GITEE_SSH_KEY GITEE_REPO:GITEE_REPO; do
+                      GITEE_SSH_KEY:GITEE_SSH_KEY GITEE_REPO:GITEE_REPO \
+                      BUYER_API_URL:BUYER_API_URL MANAGER_API_URL:MANAGER_API_URL IM_API_URL:IM_API_URL \
+                      IM_WS_URL:IM_WS_URL PC_URL:PC_URL WAP_URL:WAP_URL SELLER_URL:SELLER_URL; do
             var="${pair#*:}"
             if [[ -z "${!var}" ]]; then
               echo "::error::缺少 ${pair%%:*}"
@@ -126,11 +59,11 @@ jobs:
           done
           [[ $has_error -eq 0 ]]
 
-      - name: Download dist
-        uses: actions/download-artifact@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
         with:
-          pattern: dist-*
-          path: dist
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Setup SSH
         env:
@@ -153,51 +86,49 @@ jobs:
           fi
           ssh-keyscan -T 10 -H gitee.com >> ~/.ssh/deploy_known_hosts
 
-      - name: Push dist to Gitee
+      - name: Push source to Gitee
         env:
           GITEE_REPO: ${{ vars.GITEE_REPO }}
         run: |
           export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/gitee_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/deploy_known_hosts"
-          git init -q publish
-          cd publish
-          if git fetch -q --depth 1 "$GITEE_REPO" "$DIST_BRANCH"; then
-            git reset -q --hard FETCH_HEAD
-          fi
-          apps=""
-          for dir in ../dist/dist-*; do
-            app="${dir#../dist/dist-}"
-            test -f "$dir/index.html"
-            mkdir -p "$app"
-            rsync -a --delete "$dir/" "$app/"
-            apps="$apps $app"
-          done
-          git add -A
-          git -c user.name="github-actions" -c user.email="github-actions@users.noreply.github.com" \
-            commit -q --allow-empty -m "dist $GITHUB_SHA"
-          git push "$GITEE_REPO" "HEAD:refs/heads/$DIST_BRANCH"
-          echo "apps=$apps" >> "$GITHUB_ENV"
+          git push --force "$GITEE_REPO" "$GITHUB_SHA:refs/heads/deploy"
 
-      - name: Pull dist on server
+      - name: Build and publish on server
         env:
           SSH_HOST: ${{ secrets.TENCENT_HOST }}
           SSH_PORT: ${{ secrets.TENCENT_PORT || 22 }}
           SSH_USER: ${{ secrets.TENCENT_USER }}
           GITEE_REPO: ${{ vars.GITEE_REPO }}
+          APP: ${{ inputs.app || 'all' }}
+          BUYER_API_URL: ${{ vars.BUYER_API_URL }}
+          MANAGER_API_URL: ${{ vars.MANAGER_API_URL }}
+          IM_API_URL: ${{ vars.IM_API_URL }}
+          IM_WS_URL: ${{ vars.IM_WS_URL }}
+          PC_URL: ${{ vars.PC_URL }}
+          WAP_URL: ${{ vars.WAP_URL }}
+          SELLER_URL: ${{ vars.SELLER_URL }}
         run: |
+          if [[ "$APP" == "all" ]]; then
+            APPS="buyer seller manager im"
+          else
+            APPS="$APP"
+          fi
           SSH_CMD="ssh -i $HOME/.ssh/deploy_key -p $SSH_PORT -o ServerAliveInterval=30 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/deploy_known_hosts"
-          $SSH_CMD "$SSH_USER@$SSH_HOST" "DEPLOY_PATH='$DEPLOY_PATH' GITEE_REPO='$GITEE_REPO' DIST_BRANCH='$DIST_BRANCH' APPS='$apps' bash -s" <<'EOF'
+          REMOTE_ENV="DEPLOY_PATH='$DEPLOY_PATH' SRC_PATH='$SRC_PATH' GITEE_REPO='$GITEE_REPO' COMMIT='$GITHUB_SHA' APPS='$APPS'"
+          REMOTE_ENV="$REMOTE_ENV BUYER_API_URL='$BUYER_API_URL' MANAGER_API_URL='$MANAGER_API_URL' IM_API_URL='$IM_API_URL' IM_WS_URL='$IM_WS_URL'"
+          REMOTE_ENV="$REMOTE_ENV PC_URL='$PC_URL' WAP_URL='$WAP_URL' SELLER_URL='$SELLER_URL'"
+          $SSH_CMD "$SSH_USER@$SSH_HOST" "$REMOTE_ENV bash -s" <<'EOF'
           set -eu
+          export DEPLOY_PATH APPS BUYER_API_URL MANAGER_API_URL IM_API_URL IM_WS_URL PC_URL WAP_URL SELLER_URL
           export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/gitee_deploy -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
-          work="$DEPLOY_PATH/.$DIST_BRANCH"
-          rm -rf "$work"
-          git clone -q --depth 1 --branch "$DIST_BRANCH" "$GITEE_REPO" "$work"
-          for app in $APPS; do
-            test -f "$work/$app/index.html"
-            mkdir -p "$DEPLOY_PATH/$app"
-            rsync -a --delete "$work/$app/" "$DEPLOY_PATH/$app/"
-            echo "$app synced"
-          done
-          rm -rf "$work"
+          if [ ! -d "$SRC_PATH/.git" ]; then
+            git clone --no-checkout "$GITEE_REPO" "$SRC_PATH"
+          fi
+          cd "$SRC_PATH"
+          git remote set-url origin "$GITEE_REPO"
+          git fetch --force origin deploy
+          git checkout --force --detach "$COMMIT"
+          bash deploy/release.sh
           EOF
 
       - name: Cleanup SSH key
